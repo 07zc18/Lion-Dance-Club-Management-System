@@ -865,7 +865,7 @@ function App(){
  return <div className="shell">
   <aside className={`sidebar ${mobile?'show':''}`}>
    <div className="brand">
-    <div className="brand-icon"><img src="/lion-sync.svg" alt="LionSync logo"/></div>
+    <div className="brand-icon"><img src="/icon-512.png" alt="LionSync logo"/></div>
     <div>
      <b>LionSync</b>
      <small>CLUB MANAGEMENT</small>
@@ -1351,7 +1351,7 @@ function Auth({
   <div className="auth-art">
    <div className="auth-brand">
     <div className="brand-icon">
-     <img src="/lion-sync.svg" alt="LionSync logo"/>
+     <img src="/icon-512.png" alt="LionSync logo"/>
     </div>
     <span>LIONSYNC</span>
    </div>
