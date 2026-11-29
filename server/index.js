@@ -5,6 +5,8 @@ import jwt from 'jsonwebtoken';
 import { createClient } from '@libsql/client';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createHash, randomBytes } from 'node:crypto';
+import nodemailer from 'nodemailer';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -49,6 +51,14 @@ async function initializeDatabase() {
       jti TEXT PRIMARY KEY,
       user_id INTEGER NOT NULL,
       expires_at TEXT NOT NULL,
+      FOREIGN KEY(user_id) REFERENCES users(id)
+    )`,
+
+    `CREATE TABLE IF NOT EXISTS password_reset_tokens (
+      token_hash TEXT PRIMARY KEY,
+      user_id INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL,
+      created_at INTEGER NOT NULL,
       FOREIGN KEY(user_id) REFERENCES users(id)
     )`
   ], 'write');
@@ -240,6 +250,242 @@ app.post('/api/auth/login', async (req, res) => {
   } catch (e) {
     console.error('Login error:', e);
     res.status(500).json({ error: 'Could not log in.' });
+  }
+});
+
+// Request a password reset email.
+app.post('/api/auth/forgot-password', async (req, res) => {
+  try {
+    const email = String(req.body?.email || '').trim().toLowerCase();
+
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return res.status(400).json({
+        error: 'Enter a valid email address.'
+      });
+    }
+
+    const smtpReady =
+      process.env.SMTP_HOST &&
+      process.env.SMTP_PORT &&
+      process.env.SMTP_USER &&
+      process.env.SMTP_PASS &&
+      process.env.SMTP_FROM &&
+      process.env.APP_URL;
+
+    if (!smtpReady) {
+      return res.status(503).json({
+        error: 'Password reset email is not configured yet. Please try again later.'
+      });
+    }
+
+    const userResult = await db.execute({
+      sql: 'SELECT id, email FROM users WHERE email = ?',
+      args: [email]
+    });
+
+    const user = userResult.rows[0];
+
+    // Do not reveal whether an account exists.
+    const genericResponse = {
+      message: 'If an account exists for that email, a password reset link will be sent.'
+    };
+
+    if (!user) {
+      return res.json(genericResponse);
+    }
+
+    const now = Math.floor(Date.now() / 1000);
+
+    // Limit repeated requests for the same account.
+    const recentResult = await db.execute({
+      sql: `
+        SELECT created_at
+        FROM password_reset_tokens
+        WHERE user_id = ?
+        ORDER BY created_at DESC
+        LIMIT 1
+      `,
+      args: [user.id]
+    });
+
+    if (
+      recentResult.rows[0] &&
+      Number(recentResult.rows[0].created_at) > now - 60
+    ) {
+      return res.json(genericResponse);
+    }
+
+    const resetToken = randomBytes(32).toString('hex');
+    const tokenHash = createHash('sha256')
+      .update(resetToken)
+      .digest('hex');
+
+    const tx = await db.transaction('write');
+
+    try {
+      await tx.execute({
+        sql: 'DELETE FROM password_reset_tokens WHERE user_id = ?',
+        args: [user.id]
+      });
+
+      await tx.execute({
+        sql: `
+          INSERT INTO password_reset_tokens
+            (token_hash, user_id, expires_at, created_at)
+          VALUES (?, ?, ?, ?)
+        `,
+        args: [tokenHash, user.id, now + 900, now]
+      });
+
+      await tx.commit();
+    } catch (error) {
+      await tx.rollback();
+      throw error;
+    }
+
+    const port = Number(process.env.SMTP_PORT);
+
+    const transporter = nodemailer.createTransport({
+      host: process.env.SMTP_HOST,
+      port,
+      secure: port === 465,
+      auth: {
+        user: process.env.SMTP_USER,
+        pass: process.env.SMTP_PASS
+      }
+    });
+
+    const appUrl = process.env.APP_URL.replace(/\/+$/, '');
+    const resetUrl =
+      `${appUrl}/?resetToken=${encodeURIComponent(resetToken)}`;
+
+    try {
+      await transporter.sendMail({
+        from: process.env.SMTP_FROM,
+        to: user.email,
+        subject: 'Reset your LionSync password',
+        text: [
+          'We received a request to reset your LionSync password.',
+          '',
+          `Use this link within 15 minutes: ${resetUrl}`,
+          '',
+          'If you did not request this, you can ignore this email.'
+        ].join('\n'),
+        html: `
+          <div style="font-family:Arial,sans-serif;max-width:560px;margin:auto;color:#302326">
+            <h2 style="color:#7b202b">Reset your LionSync password</h2>
+            <p>We received a request to reset your LionSync account password.</p>
+            <p>This link expires in <strong>15 minutes</strong> and can only be used once.</p>
+            <p>
+              <a href="${resetUrl}"
+                 style="display:inline-block;background:#7b202b;color:white;padding:12px 20px;text-decoration:none;border-radius:8px">
+                Reset password
+              </a>
+            </p>
+            <p>If you did not request this, you can safely ignore this email.</p>
+          </div>
+        `
+      });
+    } catch (emailError) {
+      // Do not leave a usable token behind if email delivery fails.
+      await db.execute({
+        sql: 'DELETE FROM password_reset_tokens WHERE token_hash = ?',
+        args: [tokenHash]
+      });
+
+      console.error('Password reset email delivery failed:', emailError);
+      return res.status(500).json({
+        error: 'Could not send the reset email. Please try again later.'
+      });
+    }
+
+    res.json(genericResponse);
+
+  } catch (error) {
+    console.error('Forgot password error:', error);
+    res.status(500).json({
+      error: 'Could not process the password reset request.'
+    });
+  }
+});
+
+// Set a new password using a valid one-time reset token.
+app.post('/api/auth/reset-password', async (req, res) => {
+  let tx;
+
+  try {
+    const token = String(req.body?.token || '').trim();
+    const password = String(req.body?.password || '');
+
+    if (!/^[a-f0-9]{64}$/i.test(token)) {
+      return res.status(400).json({
+        error: 'This reset link is invalid or has expired. Please request a new one.'
+      });
+    }
+
+    if (password.length < 8) {
+      return res.status(400).json({
+        error: 'Your new password must contain at least 8 characters.'
+      });
+    }
+
+    const tokenHash = createHash('sha256')
+      .update(token)
+      .digest('hex');
+
+    const now = Math.floor(Date.now() / 1000);
+
+    tx = await db.transaction('write');
+
+    const tokenResult = await tx.execute({
+      sql: `
+        SELECT user_id
+        FROM password_reset_tokens
+        WHERE token_hash = ? AND expires_at > ?
+      `,
+      args: [tokenHash, now]
+    });
+
+    const resetRecord = tokenResult.rows[0];
+
+    if (!resetRecord) {
+      await tx.rollback();
+      tx = null;
+
+      return res.status(400).json({
+        error: 'This reset link is invalid or has expired. Please request a new one.'
+      });
+    }
+
+    const passwordHash = await bcrypt.hash(password, 12);
+
+    await tx.execute({
+      sql: 'UPDATE users SET password_hash = ? WHERE id = ?',
+      args: [passwordHash, resetRecord.user_id]
+    });
+
+    // Remove all outstanding reset links for this account.
+    await tx.execute({
+      sql: 'DELETE FROM password_reset_tokens WHERE user_id = ?',
+      args: [resetRecord.user_id]
+    });
+
+    await tx.commit();
+    tx = null;
+
+    res.json({
+      message: 'Your password has been reset successfully. You can now sign in.'
+    });
+
+  } catch (error) {
+    if (tx) {
+      try { await tx.rollback(); } catch {}
+    }
+
+    console.error('Reset password error:', error);
+    res.status(500).json({
+      error: 'Could not reset your password. Please try again.'
+    });
   }
 });
 

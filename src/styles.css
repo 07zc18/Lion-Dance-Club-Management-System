@@ -555,3 +555,33 @@
 .account-details{
  margin-top:20px;
 }
+
+/* Forgot password and password reset */
+.auth-forgot {
+  display: block;
+  width: 100%;
+  margin: -8px 0 14px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #8b3038;
+  text-align: right;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.auth-forgot:hover {
+  text-decoration: underline;
+}
+
+.success-box {
+  padding: 12px 14px;
+  border: 1px solid #b9d9c2;
+  border-radius: 9px;
+  background: #eff8f1;
+  color: #24633a;
+  font-size: 13px;
+  line-height: 1.5;
+}

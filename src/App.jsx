@@ -176,11 +176,25 @@ function getTokenPayload(token){
 }
 
 function App(){
- const [token,setToken]=useState(localStorage.getItem('ld_token')||'');
+ const initialResetToken =
+  new URLSearchParams(window.location.search).get('resetToken') ||
+  new URLSearchParams(window.location.hash.replace(/^#/, '')).get('resetToken') ||
+  '';
+
+ const [token,setToken]=useState(()=>{
+  if(initialResetToken){
+   localStorage.removeItem('ld_token');
+   return '';
+  }
+  return localStorage.getItem('ld_token')||'';
+ });
  const [user,setUser]=useState(null);
- const [authMode,setAuthMode]=useState('login');
+ const [authMode,setAuthMode]=useState(initialResetToken?'reset':'login');
+ const [resetToken,setResetToken]=useState(initialResetToken);
  const [authForm,setAuthForm]=useState({name:'',email:'',password:''});
+ const [authConfirmPassword,setAuthConfirmPassword]=useState('');
  const [authError,setAuthError]=useState('');
+ const [authNotice,setAuthNotice]=useState('');
  const [authBusy,setAuthBusy]=useState(false);
 
  const [data,setData]=useState(defaults());
@@ -509,8 +523,41 @@ function App(){
   e.preventDefault();
   setAuthBusy(true);
   setAuthError('');
+  setAuthNotice('');
 
   try{
+   if(authMode==='forgot'){
+    const result=await api('/auth/forgot-password',{
+     method:'POST',
+     body:JSON.stringify({email:authForm.email})
+    });
+
+    setAuthNotice(result.message);
+    return;
+   }
+
+   if(authMode==='reset'){
+    if(authForm.password!==authConfirmPassword){
+     throw new Error('The passwords do not match.');
+    }
+
+    const result=await api('/auth/reset-password',{
+     method:'POST',
+     body:JSON.stringify({
+      token:resetToken,
+      password:authForm.password
+     })
+    });
+
+    setAuthMode('login');
+    setResetToken('');
+    setAuthForm({...authForm,password:''});
+    setAuthConfirmPassword('');
+    setAuthNotice(result.message || 'Your password has been reset successfully. Please sign in.');
+    window.history.replaceState({},document.title,window.location.pathname);
+    return;
+   }
+
    const result=await api('/auth/'+authMode,{
     method:'POST',
     body:JSON.stringify(authForm)
@@ -526,7 +573,6 @@ function App(){
    setAuthBusy(false);
   }
  }
-
  function logout(){
   localStorage.removeItem('ld_token');
   setToken('');
@@ -623,6 +669,10 @@ function App(){
    setForm={setAuthForm}
    submit={submitAuth}
    error={authError}
+   notice={authNotice}
+   setNotice={setAuthNotice}
+   confirmPassword={authConfirmPassword}
+   setConfirmPassword={setAuthConfirmPassword}
    busy={authBusy}
   />;
  }
@@ -1277,8 +1327,25 @@ function Account({user,setUser,api,logout,notify}){
  </>;
 }
 
-function Auth({mode,setMode,form,setForm,submit,error,busy}){
+function Auth({
+ mode,setMode,form,setForm,submit,error,notice,setNotice,
+ confirmPassword,setConfirmPassword,busy
+}){
  const [showPassword,setShowPassword]=useState(false);
+ const [showConfirmPassword,setShowConfirmPassword]=useState(false);
+
+ function changeMode(nextMode){
+  setShowPassword(false);
+  setShowConfirmPassword(false);
+  setNotice('');
+  setMode(nextMode);
+ }
+
+ const isLogin=mode==='login';
+ const isRegister=mode==='register';
+ const isForgot=mode==='forgot';
+ const isReset=mode==='reset';
+ const needsPassword=isLogin||isRegister||isReset;
 
  return <div className="auth-page">
   <div className="auth-art">
@@ -1301,11 +1368,25 @@ function Auth({mode,setMode,form,setForm,submit,error,busy}){
   <div className="auth-panel">
    <form className="auth-card" onSubmit={submit}>
     <div className="auth-symbol"><Lock/></div>
-    <div className="eyebrow">WELCOME</div>
-    <h2>{mode==='login'?'Sign in to LionSync':'Create your LionSync account'}</h2>
-    <p>{mode==='login'?'Access your club records from any device.':'Start managing your lion dance club records.'}</p>
+    <div className="eyebrow">
+     {isForgot?'ACCOUNT RECOVERY':isReset?'NEW PASSWORD':'WELCOME'}
+    </div>
 
-    {mode==='register'&&
+    <h2>
+     {isLogin?'Sign in to LionSync':
+      isRegister?'Create your LionSync account':
+      isForgot?'Forgot your password?':
+      'Reset your password'}
+    </h2>
+
+    <p>
+     {isLogin?'Access your club records from any device.':
+      isRegister?'Start managing your lion dance club records.':
+      isForgot?'Enter the email address linked to your account. We will send a reset link if the account exists.':
+      'Choose a new password for your LionSync account.'}
+    </p>
+
+    {isRegister&&
      <label>
       Username
       <input
@@ -1318,65 +1399,116 @@ function Auth({mode,setMode,form,setForm,submit,error,busy}){
      </label>
     }
 
-    <label>
-     Email address
-     <input
-      required
-      type="email"
-      value={form.email}
-      onChange={e=>setForm({...form,email:e.target.value})}
-      placeholder="name@example.com"
-     />
-    </label>
-
-    <label className="auth-password-field">
-     <span>Password</span>
-     <div className="password-input-wrap">
+    {!isReset&&
+     <label>
+      Email address
       <input
        required
-       minLength="8"
-       type={showPassword?'text':'password'}
-       value={form.password}
-       onChange={e=>setForm({...form,password:e.target.value})}
-       placeholder="At least 8 characters"
-       autoComplete={mode==='login'?'current-password':'new-password'}
+       type="email"
+       value={form.email}
+       onChange={e=>setForm({...form,email:e.target.value})}
+       placeholder="name@example.com"
+       autoComplete="email"
       />
-      <button
-       type="button"
-       className="password-toggle"
-       onClick={()=>setShowPassword(value=>!value)}
-       aria-label={showPassword?'Hide password':'Show password'}
-       title={showPassword?'Hide password':'Show password'}
-      >
-       {showPassword?<EyeOff size={18}/>:<Eye size={18}/>}
-      </button>
-     </div>
-    </label>
+     </label>
+    }
+
+    {needsPassword&&
+     <>
+      <label className="auth-password-field">
+       <span>Password</span>
+       <div className="password-input-wrap">
+        <input
+         required
+         minLength="8"
+         type={showPassword?'text':'password'}
+         value={form.password}
+         onChange={e=>setForm({...form,password:e.target.value})}
+         placeholder="At least 8 characters"
+         autoComplete={isLogin?'current-password':'new-password'}
+        />
+        <button
+         type="button"
+         className="password-toggle"
+         onClick={()=>setShowPassword(value=>!value)}
+         aria-label={showPassword?'Hide password':'Show password'}
+         title={showPassword?'Hide password':'Show password'}
+        >
+         {showPassword?<EyeOff size={18}/>:<Eye size={18}/>}
+        </button>
+       </div>
+      </label>
+
+      {isReset&&
+       <label className="auth-password-field">
+        <span>Confirm new password</span>
+        <div className="password-input-wrap">
+         <input
+          required
+          minLength="8"
+          type={showConfirmPassword?'text':'password'}
+          value={confirmPassword}
+          onChange={e=>setConfirmPassword(e.target.value)}
+          placeholder="Enter your new password again"
+          autoComplete="new-password"
+         />
+         <button
+          type="button"
+          className="password-toggle"
+          onClick={()=>setShowConfirmPassword(value=>!value)}
+          aria-label={showConfirmPassword?'Hide confirmation':'Show confirmation'}
+          title={showConfirmPassword?'Hide password':'Show password'}
+         >
+          {showConfirmPassword?<EyeOff size={18}/>:<Eye size={18}/>}
+         </button>
+        </div>
+       </label>
+      }
+     </>
+    }
+
+    {isLogin&&
+     <button
+      type="button"
+      className="auth-forgot"
+      onClick={()=>changeMode('forgot')}
+     >
+      Forgot password?
+     </button>
+    }
 
     {error&&<div className="error-box">{error}</div>}
+    {notice&&<div className="success-box" role="status">{notice}</div>}
 
     <button className="btn primary full" disabled={busy}>
-     {busy?'Please wait…':mode==='login'?'Sign in':'Create account'}
+     {busy?'Please wait…':
+      isLogin?'Sign in':
+      isRegister?'Create account':
+      isForgot?'Send reset link':
+      'Reset password'}
     </button>
 
     <div className="auth-switch">
-     {mode==='login'?"Don't have an account?":"Already have an account?"}
-     {' '}
-     <button
-      type="button"
-      onClick={()=>{
-       setShowPassword(false);
-       setMode(mode==='login'?'register':'login');
-      }}
-     >
-      {mode==='login'?'Register':'Sign in'}
-     </button>
+     {isLogin||isRegister?
+      <>
+       {isLogin?"Don't have an account?":"Already have an account?"}
+       {' '}
+       <button
+        type="button"
+        onClick={()=>changeMode(isLogin?'register':'login')}
+       >
+        {isLogin?'Register':'Sign in'}
+       </button>
+      </>:
+      <button type="button" onClick={()=>changeMode('login')}>
+       Back to sign in
+      </button>
+     }
     </div>
    </form>
   </div>
  </div>;
 }
-
 function Heading({eyebrow,title,desc,action}){return <div className="page-heading"><div><div className="eyebrow">{eyebrow}</div><h1>{title}</h1><p>{desc}</p></div>{action}</div>}
 function Stat({label,value,sub,icon:Icon,tone=''}){return <div className="stat-card"><div className={'stat-icon '+tone}><Icon size={19}/></div><div className="stat-label">{label}</div><div className="stat-value">{value}</div><div className="stat-sub">{sub}</div></div>}
 function Panel({title,desc,children,action}){return <section className="panel"><div className="panel-head"><div><h3>{title}</h3>{desc&&<p>{desc}</p>}</div>{action}</div>{children}</section>}
