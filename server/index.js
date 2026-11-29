@@ -6,7 +6,7 @@ import { createClient } from '@libsql/client';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash, randomBytes } from 'node:crypto';
-import nodemailer from 'nodemailer';
+
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -264,15 +264,11 @@ app.post('/api/auth/forgot-password', async (req, res) => {
       });
     }
 
-    const smtpReady =
-      process.env.SMTP_HOST &&
-      process.env.SMTP_PORT &&
-      process.env.SMTP_USER &&
-      process.env.SMTP_PASS &&
-      process.env.SMTP_FROM &&
+    const resendReady =
+      process.env.RESEND_API_KEY &&
       process.env.APP_URL;
 
-    if (!smtpReady) {
+    if (!resendReady) {
       return res.status(503).json({
         error: 'Password reset email is not configured yet. Please try again later.'
       });
@@ -343,49 +339,67 @@ app.post('/api/auth/forgot-password', async (req, res) => {
       throw error;
     }
 
-    const port = Number(process.env.SMTP_PORT);
-
-    const transporter = nodemailer.createTransport({
-      host: process.env.SMTP_HOST,
-      port,
-      secure: port === 465,
-      auth: {
-        user: process.env.SMTP_USER,
-        pass: process.env.SMTP_PASS
-      }
-    });
-
     const appUrl = process.env.APP_URL.replace(/\/+$/, '');
     const resetUrl =
       `${appUrl}/?resetToken=${encodeURIComponent(resetToken)}`;
 
     try {
-      await transporter.sendMail({
-        from: process.env.SMTP_FROM,
-        to: user.email,
-        subject: 'Reset your LionSync password',
-        text: [
-          'We received a request to reset your LionSync password.',
-          '',
-          `Use this link within 15 minutes: ${resetUrl}`,
-          '',
-          'If you did not request this, you can ignore this email.'
-        ].join('\n'),
-        html: `
-          <div style="font-family:Arial,sans-serif;max-width:560px;margin:auto;color:#302326">
-            <h2 style="color:#7b202b">Reset your LionSync password</h2>
-            <p>We received a request to reset your LionSync account password.</p>
-            <p>This link expires in <strong>15 minutes</strong> and can only be used once.</p>
-            <p>
-              <a href="${resetUrl}"
-                 style="display:inline-block;background:#7b202b;color:white;padding:12px 20px;text-decoration:none;border-radius:8px">
-                Reset password
-              </a>
-            </p>
-            <p>If you did not request this, you can safely ignore this email.</p>
-          </div>
-        `
+      const emailText = [
+        'We received a request to reset your LionSync password.',
+        '',
+        `Use this link within 15 minutes: ${resetUrl}`,
+        '',
+        'If you did not request this, you can ignore this email.'
+      ].join('\n');
+
+      const emailHtml = `
+        <div style="font-family:Arial,sans-serif;max-width:560px;margin:auto;color:#302326">
+          <h2 style="color:#7b202b">Reset your LionSync password</h2>
+          <p>We received a request to reset your LionSync account password.</p>
+          <p>This link expires in <strong>15 minutes</strong> and can only be used once.</p>
+          <p>
+            <a href="${resetUrl}"
+               style="display:inline-block;background:#7b202b;color:white;padding:12px 20px;text-decoration:none;border-radius:8px">
+              Reset password
+            </a>
+          </p>
+          <p>If you did not request this, you can safely ignore this email.</p>
+        </div>
+      `;
+
+      const resendResponse = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${process.env.RESEND_API_KEY}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          from: process.env.RESEND_FROM || 'LionSync <onboarding@resend.dev>',
+          to: [user.email],
+          subject: 'Reset your LionSync password',
+          text: emailText,
+          html: emailHtml
+        }),
+        signal: AbortSignal.timeout(15000)
       });
+
+      const resendResult = await resendResponse.json().catch(() => ({}));
+
+      if (!resendResponse.ok) {
+        const detail =
+          typeof resendResult.message === 'string'
+            ? resendResult.message
+            : JSON.stringify(resendResult);
+
+        throw new Error(
+          `Resend API returned HTTP ${resendResponse.status}: ${detail}`
+        );
+      }
+
+      console.log('Password reset email accepted by Resend:', {
+        emailId: resendResult.id || 'unknown'
+      });
+
     } catch (emailError) {
       // Do not leave a usable token behind if email delivery fails.
       await db.execute({
