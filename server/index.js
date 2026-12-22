@@ -1,7 +1,6 @@
 import express from 'express';
 import cors from 'cors';
 import bcrypt from 'bcryptjs';
-import jwt from 'jsonwebtoken';
 import { createClient } from '@libsql/client';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -54,13 +53,24 @@ async function initializeDatabase() {
       FOREIGN KEY(user_id) REFERENCES users(id)
     )`,
 
-    `CREATE TABLE IF NOT EXISTS password_reset_tokens (
+        `CREATE TABLE IF NOT EXISTS password_reset_tokens (
       token_hash TEXT PRIMARY KEY,
       user_id INTEGER NOT NULL,
       expires_at INTEGER NOT NULL,
       created_at INTEGER NOT NULL,
       FOREIGN KEY(user_id) REFERENCES users(id)
-    )`
+    )`,
+
+    `CREATE TABLE IF NOT EXISTS sessions (
+      token_hash TEXT PRIMARY KEY,
+      user_id INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL,
+      created_at INTEGER NOT NULL,
+      FOREIGN KEY(user_id) REFERENCES users(id)
+    )`,
+
+    `CREATE INDEX IF NOT EXISTS idx_sessions_user_id
+      ON sessions(user_id)`
   ], 'write');
 
   // Preserve compatibility with older database schemas.
@@ -90,35 +100,92 @@ const app = express();
 app.use(cors());
 app.use(express.json({ limit: '5mb' }));
 
-if (process.env.NODE_ENV === 'production' && !process.env.JWT_SECRET) {
-  throw new Error('JWT_SECRET must be set in production.');
+const SESSION_DURATION_SECONDS = 30 * 24 * 60 * 60;
+
+// Generate a secure random session token.
+function createSessionToken() {
+  return randomBytes(32).toString('hex');
 }
 
-const secret =
-  process.env.JWT_SECRET || 'change-this-secret-before-deployment';
+// Store only the SHA-256 hash of the session token.
+function hashSessionToken(token) {
+  return createHash('sha256')
+    .update(token)
+    .digest('hex');
+}
 
-const sign = user =>
-  jwt.sign(
-    {
-      id: user.id,
-      email: user.email,
-      name: user.name
-    },
-    secret,
-    { expiresIn: '7d' }
-  );
+// Create a new 30-day session.
+async function createSession(userId) {
+  const token = createSessionToken();
+  const tokenHash = hashSessionToken(token);
 
-function auth(req, res, next) {
+  const now = Math.floor(Date.now() / 1000);
+  const expiresAt = now + SESSION_DURATION_SECONDS;
+
+  await db.execute({
+    sql: `
+      INSERT INTO sessions (
+        token_hash,
+        user_id,
+        expires_at,
+        created_at
+      )
+      VALUES (?, ?, ?, ?)
+    `,
+    args: [tokenHash, userId, expiresAt, now]
+  });
+
+  return token;
+}
+
+// Verify and refresh an authenticated session.
+async function auth(req, res, next) {
   try {
     const token = (req.headers.authorization || '')
-      .replace(/^Bearer\s+/, '');
+      .replace(/^Bearer\s+/i, '')
+      .trim();
 
-    if (!token) throw new Error('Missing token');
+    if (!/^[a-f0-9]{64}$/i.test(token)) {
+      return res.status(401).json({
+        error: 'Please log in again.'
+      });
+    }
 
-    req.user = jwt.verify(token, secret);
+    const tokenHash = hashSessionToken(token);
+    const now = Math.floor(Date.now() / 1000);
+    const expiresAt = now + SESSION_DURATION_SECONDS;
+
+    const result = await db.execute({
+      sql: `
+        UPDATE sessions
+        SET expires_at = ?
+        WHERE token_hash = ?
+          AND expires_at > ?
+        RETURNING user_id
+      `,
+      args: [expiresAt, tokenHash, now]
+    });
+
+    const session = result.rows[0];
+
+    if (!session) {
+      return res.status(401).json({
+        error: 'Your session has expired. Please log in again.'
+      });
+    }
+
+    req.user = {
+      id: Number(session.user_id)
+    };
+
     next();
-  } catch {
-    res.status(401).json({ error: 'Please log in again.' });
+
+  } catch (error) {
+    console.error('Session authentication error:', error);
+
+    res.status(500).json({
+      error: 'Could not verify your session.'
+    });
   }
 }
 
@@ -135,6 +202,7 @@ async function getUser(id) {
   return result.rows[0] || null;
 }
 
+// Account registration
 // Account registration
 app.post('/api/auth/register', async (req, res) => {
   let tx;
@@ -196,12 +264,22 @@ app.post('/api/auth/register', async (req, res) => {
       ]
     });
 
-    const user = await getUser(userId);
-
+    // Commit account creation before looking up the user.
     await tx.commit();
     tx = null;
 
-    res.json({ token: sign(user), user });
+    const user = await getUser(userId);
+
+    if (!user) {
+      return res.status(500).json({
+        error: 'Account was created, but could not retrieve user details.'
+      });
+    }
+
+    // Create a new 30-day session.
+    const token = await createSession(user.id);
+
+    res.json({ token, user });
 
   } catch (e) {
     if (tx) {
@@ -218,7 +296,6 @@ app.post('/api/auth/register', async (req, res) => {
     res.status(500).json({ error: 'Could not create account.' });
   }
 });
-
 // Account login
 app.post('/api/auth/login', async (req, res) => {
   try {
@@ -245,7 +322,9 @@ app.post('/api/auth/login', async (req, res) => {
       });
     }
 
-    res.json({ token: sign(user), user });
+    const token = await createSession(user.id);
+
+    res.json({ token, user });
 
   } catch (e) {
     console.error('Login error:', e);
@@ -484,6 +563,12 @@ app.post('/api/auth/reset-password', async (req, res) => {
       args: [resetRecord.user_id]
     });
 
+    // Revoke all existing login sessions after a password reset.
+    await tx.execute({
+      sql: 'DELETE FROM sessions WHERE user_id = ?',
+      args: [resetRecord.user_id]
+    });
+
     await tx.commit();
     tx = null;
 
@@ -502,7 +587,6 @@ app.post('/api/auth/reset-password', async (req, res) => {
     });
   }
 });
-
 // Current account
 app.get('/api/auth/me', auth, async (req, res) => {
   try {
@@ -519,6 +603,32 @@ app.get('/api/auth/me', auth, async (req, res) => {
   } catch (e) {
     console.error('Account verification error:', e);
     res.status(500).json({ error: 'Could not verify account.' });
+  }
+});
+
+// Log out and revoke the current session.
+app.post('/api/auth/logout', auth, async (req, res) => {
+  try {
+    const token = (req.headers.authorization || '')
+      .replace(/^Bearer\s+/i, '')
+      .trim();
+
+    const tokenHash = hashSessionToken(token);
+
+    await db.execute({
+      sql: 'DELETE FROM sessions WHERE token_hash = ?',
+      args: [tokenHash]
+    });
+
+    res.json({
+      message: 'Logged out successfully.'
+    });
+
+  } catch (e) {
+    console.error('Logout error:', e);
+    res.status(500).json({
+      error: 'Could not log out.'
+    });
   }
 });
 

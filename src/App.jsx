@@ -163,18 +163,6 @@ async function saveOfflineAccount(userId,user,data,pending,version=0){
  });
 }
 
-function getTokenPayload(token){
- try{
-  const part=token.split('.')[1];
-  const base64=part.replace(/-/g,'+').replace(/_/g,'/');
-  const binary=atob(base64.padEnd(Math.ceil(base64.length/4)*4,'='));
-  const bytes=Uint8Array.from(binary,c=>c.charCodeAt(0));
-  return JSON.parse(new TextDecoder().decode(bytes));
- }catch{
-  return null;
- }
-}
-
 function App(){
  const initialResetToken =
   new URLSearchParams(window.location.search).get('resetToken') ||
@@ -299,128 +287,134 @@ function App(){
 
   setShowInstallHelp(true);
  };
- useEffect(()=>{
-  if(!token){
-   setLoaded(true);
-   setDataDirty(false);
-   setSyncStatus('synced');
-   return;
-  }
 
-  let live=true;
+  useEffect(()=>{
+    if(!token){
+    setLoaded(true);
+    setDataDirty(false);
+    setSyncStatus('synced');
+    return;
+    }
 
-  (async()=>{
-   const payload=getTokenPayload(token);
-   const accountId=payload?.id;
+    let live=true;
 
-   try{
-    const cached=accountId ? await readOfflineAccount(accountId) : null;
+    (async()=>{
+    let accountId=Number(localStorage.getItem('ld_user_id'))||null;
 
-    const [me,remote]=await Promise.all([
-     api('/auth/me'),
-     api('/data')
-    ]);
-
-    if(!live)return;
-
-    if(cached?.pending){
-     try{
-      const localData=migrateData(cached.data);
-
-      const saved=await api('/data',{
-       method:'PUT',
-       body:JSON.stringify({
-        data:localData,
-        expectedVersion:Number(cached.version||0)
-       })
-      });
+    try{
+      const me=await api('/auth/me');
 
       if(!live)return;
 
+      accountId=Number(me.user.id);
+      localStorage.setItem('ld_user_id',String(accountId));
+
+      const cached=accountId ? await readOfflineAccount(accountId) : null;
+
+      const remote=await api('/data');
+
+      if(!live)return;
+
+      if(cached?.pending){
+      try{
+        const localData=migrateData(cached.data);
+
+        const saved=await api('/data',{
+        method:'PUT',
+        body:JSON.stringify({
+          data:localData,
+          expectedVersion:Number(cached.version||0)
+        })
+        });
+
+        if(!live)return;
+
+        setUser(me.user);
+        setData(localData);
+        setDataVersion(saved.version);
+        setDataDirty(false);
+        setSyncStatus('synced');
+
+        await saveOfflineAccount(
+        me.user.id,me.user,localData,false,saved.version
+        );
+
+        notify('Your offline changes have been synchronized.');
+      }catch(error){
+        if(!live)return;
+
+        if(error.status===409){
+        const localData=migrateData(cached.data);
+
+        setUser(me.user);
+        setData(localData);
+        setDataVersion(Number(cached.version||0));
+        setDataDirty(false);
+        setSyncStatus('conflict');
+
+        notify('Sync conflict: your offline changes are preserved locally.');
+        }else{
+        throw error;
+        }
+      }
+      }else{
+      const remoteData=migrateData(remote.data);
+
       setUser(me.user);
-      setData(localData);
-      setDataVersion(saved.version);
+      setData(remoteData);
+      setDataVersion(Number(remote.version||0));
       setDataDirty(false);
       setSyncStatus('synced');
 
       await saveOfflineAccount(
-       me.user.id,me.user,localData,false,saved.version
+        me.user.id,me.user,remoteData,false,Number(remote.version||0)
       );
+      }
 
-      notify('Your offline changes have been synchronized.');
-     }catch(error){
+      if(live)setLoaded(true);
+    }catch(error){
       if(!live)return;
 
-      if(error.status===409){
-       const localData=migrateData(cached.data);
-
-       setUser(me.user);
-       setData(localData);
-       setDataVersion(Number(cached.version||0));
-       setDataDirty(false);
-       setSyncStatus('conflict');
-
-       notify('Sync conflict: your offline changes are preserved locally.');
-      }else{
-       throw error;
+      if(error.status===401){
+      localStorage.removeItem('ld_token');
+      localStorage.removeItem('ld_user_id');
+      setToken('');
+      setUser(null);
+      setLoaded(true);
+      setSyncStatus('synced');
+      notify('Please log in again.');
+      return;
       }
-     }
-    }else{
-     const remoteData=migrateData(remote.data);
 
-     setUser(me.user);
-     setData(remoteData);
-     setDataVersion(Number(remote.version||0));
-     setDataDirty(false);
-     setSyncStatus('synced');
+      if(accountId){
+      try{
+        const cached=await readOfflineAccount(accountId);
 
-     await saveOfflineAccount(
-      me.user.id,me.user,remoteData,false,Number(remote.version||0)
-     );
-    }
+        if(cached){
+        setUser(cached.user);
+        setData(migrateData(cached.data));
+        setDataVersion(Number(cached.version||0));
+        setDataDirty(false);
+        setSyncStatus(cached.pending?'offline-pending':'offline');
+        setLoaded(true);
 
-    if(live)setLoaded(true);
-   }catch(error){
-    if(!live)return;
-
-    if(error.status===401){
-     localStorage.removeItem('ld_token');
-     setToken('');
-     setUser(null);
-     setLoaded(true);
-     setSyncStatus('synced');
-     notify('Please log in again.');
-     return;
-    }
-
-    if(accountId){
-     try{
-      const cached=await readOfflineAccount(accountId);
-
-      if(cached){
-       setUser(cached.user);
-       setData(migrateData(cached.data));
-       setDataVersion(Number(cached.version||0));
-       setDataDirty(false);
-       setSyncStatus(cached.pending?'offline-pending':'offline');
-       setLoaded(true);
-
-       notify('Offline mode: using saved account data.');
-       return;
+        notify('Offline mode: using saved account data.');
+        return;
+        }
+      }catch(storageError){
+        console.error('Offline storage error:',storageError);
       }
-     }catch(storageError){
-      console.error('Offline storage error:',storageError);
-     }
+      }
+
+      setLoaded(true);
+      setSyncStatus('offline');
+      notify('Unable to connect. Connect to the internet to load this account.');
     }
+    })();
 
-    setLoaded(true);
-    setSyncStatus('offline');
-    notify('Unable to connect. Connect to the internet to load this account.');
-   }
-  })();
+    return()=>{live=false};
+  },[token]);
 
-  return()=>{live=false};
- },[token]);
 
  useEffect(()=>{
   if(!token||!loaded||!user||!dataDirty)return;
@@ -519,72 +513,90 @@ function App(){
   setToast(s);
  }
 
- async function submitAuth(e){
-  e.preventDefault();
-  setAuthBusy(true);
-  setAuthError('');
-  setAuthNotice('');
 
-  try{
-   if(authMode==='forgot'){
-    const result=await api('/auth/forgot-password',{
-     method:'POST',
-     body:JSON.stringify({email:authForm.email})
-    });
+  async function submitAuth(e){
+    e.preventDefault();
+    setAuthBusy(true);
+    setAuthError('');
+    setAuthNotice('');
 
-    setAuthNotice(result.message);
-    return;
-   }
+    try{
+      if(authMode==='forgot'){
+        const result=await api('/auth/forgot-password',{
+          method:'POST',
+          body:JSON.stringify({email:authForm.email})
+        });
 
-   if(authMode==='reset'){
-    if(authForm.password!==authConfirmPassword){
-     throw new Error('The passwords do not match.');
+        setAuthNotice(result.message);
+        return;
+      }
+
+      if(authMode==='reset'){
+        if(authForm.password!==authConfirmPassword){
+          throw new Error('The passwords do not match.');
+        }
+
+        const result=await api('/auth/reset-password',{
+          method:'POST',
+          body:JSON.stringify({
+            token:resetToken,
+            password:authForm.password
+          })
+        });
+
+        setAuthMode('login');
+        setResetToken('');
+        setAuthForm({...authForm,password:''});
+        setAuthConfirmPassword('');
+        setAuthNotice(
+          result.message || 'Your password has been reset successfully. Please sign in.'
+        );
+        window.history.replaceState({},document.title,window.location.pathname);
+        return;
+      }
+
+      const result=await api('/auth/'+authMode,{
+        method:'POST',
+        body:JSON.stringify(authForm)
+      });
+
+      localStorage.setItem('ld_token',result.token);
+      localStorage.setItem('ld_user_id',String(result.user.id));
+
+      setUser(result.user);
+      setToken(result.token);
+      setLoaded(false);
+
+    }catch(e){
+      setAuthError(e.message);
+    }finally{
+      setAuthBusy(false);
     }
-
-    const result=await api('/auth/reset-password',{
-     method:'POST',
-     body:JSON.stringify({
-      token:resetToken,
-      password:authForm.password
-     })
-    });
-
-    setAuthMode('login');
-    setResetToken('');
-    setAuthForm({...authForm,password:''});
-    setAuthConfirmPassword('');
-    setAuthNotice(result.message || 'Your password has been reset successfully. Please sign in.');
-    window.history.replaceState({},document.title,window.location.pathname);
-    return;
-   }
-
-   const result=await api('/auth/'+authMode,{
-    method:'POST',
-    body:JSON.stringify(authForm)
-   });
-
-   localStorage.setItem('ld_token',result.token);
-   setUser(result.user);
-   setToken(result.token);
-   setLoaded(false);
-  }catch(e){
-   setAuthError(e.message);
-  }finally{
-   setAuthBusy(false);
   }
- }
- function logout(){
-  localStorage.removeItem('ld_token');
-  setToken('');
-  setUser(null);
-  setData(defaults());
-  setDataDirty(false);
-  setDataVersion(0);
-  setSyncStatus('synced');
-  setLoaded(true);
-  setPage('overview');
- }
 
+   async function logout(){
+    try{
+      if(token){
+        await api('/auth/logout',{
+          method:'POST'
+        });
+      }
+    }catch(error){
+      console.error('Logout error:',error);
+    }finally{
+      localStorage.removeItem('ld_token');
+      localStorage.removeItem('ld_user_id');
+
+      setToken('');
+      setUser(null);
+      setData(defaults());
+      setDataDirty(false);
+      setDataVersion(0);
+      setSyncStatus('synced');
+      setLoaded(true);
+      setPage('overview');
+    }
+  }
  const update=patch=>{
   setData(d=>({...d,...patch}));
   setDataDirty(true);
